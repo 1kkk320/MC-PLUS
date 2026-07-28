@@ -5,6 +5,7 @@
 import numpy as np
 
 from tracker.matching import *
+from tracker.pit_manager import PITManager
 from tracker.trajectory import Trajectory
 from utils.utils import norm_realative_radian
 
@@ -18,6 +19,7 @@ class Base3DTracker:
         self.id_seed = 0
         self.cache_size = 3
         self.track_id_counter = 0
+        self.pit_manager = PITManager(cfg)
 
     def get_trajectory_bbox(self, all_trajs):
         track_ids = sorted(all_trajs.keys())
@@ -47,6 +49,7 @@ class Base3DTracker:
             trajs, frame_info.bboxes, self.cfg
         )
         matched_det_indices = set(match_res[:, 1])
+        matched_track_indices = set(match_res[:, 0])
 
         unmatched_det_indices = np.array(
             [i for i in range(dets_cnt) if i not in matched_det_indices]
@@ -55,7 +58,7 @@ class Base3DTracker:
         unmatched_trajs = {}
         for i in range(trajs_cnt):
             track_id = trajs[i].track_id
-            if i in match_res[:, 0]:
+            if i in matched_track_indices:
                 indexes = np.where(match_res[:, 0] == i)[0]
                 self.all_trajs[track_id].update(
                     frame_info.bboxes[match_res[indexes, 1][0]], cost_matrix[indexes][0]
@@ -119,6 +122,33 @@ class Base3DTracker:
                 [i for i in range(dets_cnt_inbev) if i not in matched_det_indices]
             )
             init_bboxes = unmatched_dets_inbev
+
+        pit_cfg = self.cfg.get("PIT", {})
+        if pit_cfg.get("ENABLED", False):
+            unmatched_track_ids = [track_id for track_id in unmatched_trajs.keys() if track_id in self.all_trajs]
+            unmatched_bboxes = [init_bboxes[i] for i in unmatched_det_indices]
+            takeovers, claimed_local_det_indices = self.pit_manager.build_takeovers(
+                self,
+                unmatched_track_ids,
+                unmatched_bboxes,
+                frame_info.frame_id,
+            )
+            for takeover in takeovers:
+                track_id = takeover["track_id"]
+                if track_id not in self.all_trajs:
+                    continue
+                det_bbox = unmatched_bboxes[takeover["det_index"]]
+                self.all_trajs[track_id].update(det_bbox, takeover["score"])
+
+            filtered_unmatched_det_indices = []
+            for local_idx, det_global_idx in enumerate(unmatched_det_indices.tolist()):
+                if local_idx in claimed_local_det_indices:
+                    continue
+                det_bbox = init_bboxes[det_global_idx]
+                if self.pit_manager.should_delay_birth(det_bbox, frame_info.frame_id):
+                    continue
+                filtered_unmatched_det_indices.append(det_global_idx)
+            unmatched_det_indices = np.array(filtered_unmatched_det_indices, dtype=int)
 
         for i in unmatched_det_indices:
             self.all_trajs[self.track_id_counter] = Trajectory(

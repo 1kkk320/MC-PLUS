@@ -6,6 +6,7 @@ import numpy as np
 import lap
 
 from tracker.cost_function import *
+from tracker.identity_affinity import apply_conservative_rotated_geom_bonus
 from utils.utils import mask_tras_dets
 
 
@@ -178,7 +179,11 @@ def cost_calculate_general(trajs, dets, cfg, transform_matrix, is_rv=False):
                 cal_cost_func = cal_rotation_gdiou_inbev
         return cal_cost_func
 
+    ambiguity_cfg = cfg.get("CONSERVATIVE_ROT_GEOM", {})
+    ambiguity_enabled = (not is_rv) and ambiguity_cfg.get("ENABLED", False)
+
     for t, trk in enumerate(trajs):
+        row_base_scores = np.full(len(dets), -np.inf, dtype=float)
         for d, det in enumerate(dets):
             trk_category = cfg["CATEGORY_MAP_TO_NUMBER"][trajs[0].bboxes[-1].category]
             match_type = "BEV"
@@ -202,6 +207,25 @@ def cost_calculate_general(trajs, dets, cfg, transform_matrix, is_rv=False):
                     cost_state_predict_ratio * pred_cost
                     + (1 - cost_state_predict_ratio) * no_pred_cost
                 )
+            row_base_scores[d] = cost_matrix[t, d]
+
+        if ambiguity_enabled and len(dets) >= 2:
+            valid_det_indices = [
+                d for d, det in enumerate(dets) if det.category == trk.bboxes[-1].category
+            ]
+            if len(valid_det_indices) >= 2:
+                valid_scores = np.array([row_base_scores[d] for d in valid_det_indices], dtype=float)
+                order = np.argsort(-valid_scores)
+                best = valid_scores[order[0]]
+                second = valid_scores[order[1]]
+                if (
+                    best >= float(ambiguity_cfg.get("MIN_BASE_SIMILARITY", 0.12))
+                    and best - second <= float(ambiguity_cfg.get("AMBIGUITY_MARGIN", 0.06))
+                ):
+                    for d in valid_det_indices:
+                        cost_matrix[t, d] = apply_conservative_rotated_geom_bonus(
+                            cost_matrix[t, d], trk, dets[d], cfg
+                        )
 
     trajs_category = np.array([traj.bboxes[-1].category for traj in trajs])
     dets_category = np.array([det.category for det in dets])
